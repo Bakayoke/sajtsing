@@ -1,3 +1,6 @@
+/** Bad user input → 422 instead of 502. */
+export class InputError extends Error {}
+
 export type TravelMode = 'walk' | 'run' | 'bike' | 'drive'
 export type BikeType = 'regular' | 'electric' | 'road'
 
@@ -44,10 +47,10 @@ function assertCoord(label: string, point?: { lat?: number; lng?: number }): Lat
   const lat = point?.lat
   const lng = point?.lng
   if (typeof lat !== 'number' || typeof lng !== 'number' || Number.isNaN(lat) || Number.isNaN(lng)) {
-    throw new Error(`Invalid ${label} coordinates`)
+    throw new InputError(`Invalid ${label} coordinates`)
   }
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-    throw new Error(`Invalid ${label} coordinates`)
+    throw new InputError(`Invalid ${label} coordinates`)
   }
   return { lat, lng }
 }
@@ -69,13 +72,13 @@ function assertInput(body: CreateRouteInput) {
     body.bikeType === 'electric' || body.bikeType === 'road' ? body.bikeType : 'regular'
 
   if (typeof durationMinutes !== 'number' || durationMinutes < 10 || durationMinutes > 180) {
-    throw new Error('Invalid durationMinutes (10–180)')
+    throw new InputError('Invalid durationMinutes (10–180)')
   }
   if (!mode || !(mode in SPEED_MS)) {
-    throw new Error('Invalid mode')
+    throw new InputError('Invalid mode')
   }
   if (end && haversineM(start, end) < 40) {
-    throw new Error('Mål måste skilja sig från start')
+    throw new InputError('Mål måste skilja sig från start')
   }
 
   return { start, end, durationMinutes, mode, bikeType }
