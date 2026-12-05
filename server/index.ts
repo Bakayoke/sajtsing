@@ -21,8 +21,6 @@ const corsOrigins = (process.env.CORS_ORIGIN ?? '')
 const allowedOrigins = [...new Set([...defaultOrigins, ...corsOrigins])]
 
 const app = express()
-// Railway sits behind one proxy hop; use the client IP from X-Forwarded-For.
-app.set('trust proxy', 1)
 app.use(
   cors({
     origin(origin, cb) {
