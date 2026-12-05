@@ -13,7 +13,11 @@ export function rateLimit({ windowMs, max }: { windowMs: number; max: number }) 
   }, windowMs).unref()
 
   return (req: Request, res: Response, next: NextFunction) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown'
+    // Railway's edge overwrites X-Forwarded-For, so its first entry is the real
+    // client IP (req.ip with 'trust proxy' picks an internal hop instead).
+    const fwd = req.headers['x-forwarded-for']
+    const first = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(',')[0]?.trim()
+    const ip = first || req.socket.remoteAddress || 'unknown'
     const now = Date.now()
     let h = hits.get(ip)
     if (!h || h.resetAt <= now) {
