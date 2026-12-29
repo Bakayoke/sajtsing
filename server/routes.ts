@@ -284,7 +284,7 @@ async function orsDirections(
   profile: string,
   body: Record<string, unknown>,
 ): Promise<OrsFeature> {
-  const url = `https://api.openrouteservice.org/v2/directions/${profile}/geojson`
+  const url = `https://api.heigit.org/openrouteservice/v2/directions/${profile}/geojson`
   const res = await fetch(url, {
     method: 'POST',
     headers: {
