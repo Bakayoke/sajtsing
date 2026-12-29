@@ -58,7 +58,7 @@ export default function App() {
     setError(null)
     if (!navigator.geolocation) {
       setLocating(false)
-      setError('Geolocation saknas i webbläsaren')
+      setError('Webbläsaren kan inte hämta din plats. Tryck på kartan för att välja start.')
       return
     }
     navigator.geolocation.getCurrentPosition(
@@ -103,6 +103,7 @@ export default function App() {
     setError(null)
     try {
       const res = await fetch(`${apiBase}/v1/routes`, {
+        signal: AbortSignal.timeout(60_000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -115,13 +116,14 @@ export default function App() {
         }),
       })
 
-      const data = await res.json()
-      if (!res.ok) {
-        throw new Error(data.error ?? 'Kunde inte skapa rutt')
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data) {
+        setError(data?.error ?? 'Något gick fel. Försök igen om en stund.')
+        return
       }
       setRoute(data as RouteResponse)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Något gick fel')
+    } catch {
+      setError('Får ingen kontakt med Sajtsing. Kolla din uppkoppling och försök igen.')
     } finally {
       setLoading(false)
     }

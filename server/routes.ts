@@ -1,5 +1,26 @@
-/** Bad user input → 422 instead of 502. */
-export class InputError extends Error {}
+/** An error whose message is written for the visitor. Anything else is logged and hidden. */
+export class UserError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+/** Bad user input. */
+export class InputError extends UserError {
+  constructor(message: string) {
+    super(message, 422)
+  }
+}
+
+/** The routing service is down, slow or out of quota, so retrying right away is pointless. */
+export class ServiceError extends UserError {
+  constructor(message = 'Rutt-tjänsten svarar inte just nu. Försök igen om en stund.', status = 503) {
+    super(message, status)
+  }
+}
 
 export type TravelMode = 'walk' | 'run' | 'bike' | 'drive'
 export type BikeType = 'regular' | 'electric' | 'road'
@@ -40,6 +61,7 @@ const ORS_PROFILE: Record<Exclude<TravelMode, 'bike'>, string> = {
 }
 
 const MAX_ROUTE_ATTEMPTS = 5
+const ORS_TIMEOUT_MS = 10_000
 
 type Travel = {
   profile: string
@@ -58,10 +80,10 @@ function assertCoord(label: string, point?: { lat?: number; lng?: number }): Lat
   const lat = point?.lat
   const lng = point?.lng
   if (typeof lat !== 'number' || typeof lng !== 'number' || Number.isNaN(lat) || Number.isNaN(lng)) {
-    throw new InputError(`Invalid ${label} coordinates`)
+    throw new InputError(`Ogiltig ${label === 'start' ? 'startpunkt' : 'målpunkt'}`)
   }
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-    throw new InputError(`Invalid ${label} coordinates`)
+    throw new InputError(`Ogiltig ${label === 'start' ? 'startpunkt' : 'målpunkt'}`)
   }
   return { lat, lng }
 }
@@ -83,10 +105,10 @@ function assertInput(body: CreateRouteInput) {
     body.bikeType === 'electric' || body.bikeType === 'road' ? body.bikeType : 'regular'
 
   if (typeof durationMinutes !== 'number' || durationMinutes < 10 || durationMinutes > 180) {
-    throw new InputError('Invalid durationMinutes (10–180)')
+    throw new InputError('Tiden måste vara mellan 10 och 180 minuter')
   }
   if (!mode || !(mode in SPEED_MS)) {
-    throw new InputError('Invalid mode')
+    throw new InputError('Ogiltigt färdsätt')
   }
   if (end && haversineM(start, end) < 40) {
     throw new InputError('Mål måste skilja sig från start')
@@ -296,19 +318,39 @@ async function orsDirections(
   body: Record<string, unknown>,
 ): Promise<OrsFeature> {
   const url = `https://api.heigit.org/openrouteservice/v2/directions/${travel.profile}/geojson`
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: apiKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) {
-    const text = await res.text()
-    throw new Error(`Routing failed (${res.status}): ${text.slice(0, 200)}`)
+  let status: number
+  let text: string
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(ORS_TIMEOUT_MS),
+    })
+    status = res.status
+    text = await res.text()
+  } catch (err) {
+    console.error('ORS unreachable:', err)
+    throw new ServiceError()
   }
-  const geojson = (await res.json()) as { features?: OrsFeature[] }
+  if (status !== 200) {
+    console.error(`ORS ${status}: ${text.slice(0, 300)}`)
+    if (status === 429) {
+      throw new ServiceError('Många vill sajtsa just nu. Vänta en minut och försök igen.')
+    }
+    // ORS answers 404 when a point is not near any road, or no route connects them
+    if (status === 404) {
+      throw new UserError('Hittar ingen väg där. Prova en punkt närmare en väg.', 422)
+    }
+    if (status === 401 || status === 403 || status === 410 || status >= 500) {
+      throw new ServiceError()
+    }
+    throw new Error(`Routing failed (${status})`)
+  }
+  const geojson = JSON.parse(text) as { features?: OrsFeature[] }
   const feature = geojson.features?.[0]
   if (!feature?.geometry?.coordinates?.length) {
     throw new Error('Routing returned no geometry')
@@ -455,11 +497,12 @@ async function createLoopRoute(
       lengthM *= Math.min(2, Math.max(0.5, ratio))
     } catch (err) {
       lastError = err instanceof Error ? err : new Error('Routing failed')
+      if (err instanceof ServiceError) break
     }
   }
 
   if (!best?.geometry?.coordinates?.length || bestScore === -Infinity) {
-    throw lastError ?? new Error('Kunde inte skapa en jämn runda — prova Ny runda')
+    throw lastError ?? new UserError('Kunde inte skapa en bra runda här. Försök igen eller ändra tiden.', 422)
   }
 
   return {
@@ -519,8 +562,9 @@ async function createToRoute(
         bestScore = score
       }
       if (score >= 0.7) break
-    } catch {
-      // try next scale
+    } catch (err) {
+      if (err instanceof ServiceError) break
+      // otherwise try next scale
     }
   }
 

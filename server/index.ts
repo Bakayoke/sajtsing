@@ -1,6 +1,6 @@
 import express from 'express'
 import cors from 'cors'
-import { createRoute, InputError } from './routes.js'
+import { createRoute, UserError } from './routes.js'
 import { rateLimit } from './rateLimit.js'
 
 const PORT = Number(process.env.PORT) || 3001
@@ -44,9 +44,12 @@ app.post('/v1/routes', rateLimit({ windowMs: 10 * 60_000, max: 30 }), async (req
     const route = await createRoute(req.body)
     res.json(route)
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown error'
-    const status = err instanceof InputError ? 422 : 502
-    res.status(status).json({ error: message })
+    if (err instanceof UserError) {
+      res.status(err.status).json({ error: err.message })
+      return
+    }
+    console.error('Route failed:', err)
+    res.status(502).json({ error: 'Något gick fel när rutten skulle skapas. Försök igen.' })
   }
 })
 
