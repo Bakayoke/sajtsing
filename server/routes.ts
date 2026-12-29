@@ -61,6 +61,7 @@ const ORS_PROFILE: Record<Exclude<TravelMode, 'bike'>, string> = {
 }
 
 const MAX_ROUTE_ATTEMPTS = 5
+const MAX_DETOUR_ATTEMPTS = 4
 const ORS_TIMEOUT_MS = 10_000
 
 type Travel = {
@@ -171,36 +172,46 @@ function destinationPoint(lat: number, lng: number, distanceM: number, bearing: 
   }
 }
 
-/** Softer A→B bulge — fewer vias, lower amplitude, avoid spike dead-ends. */
-function detourCoordinates(
+/**
+ * A→B along a circular arc of the given length. Slightly longer than the
+ * straight line gives a gentle bow, much longer gives almost a full circle,
+ * so any amount of time can be filled without out-and-back spikes.
+ */
+function arcCoordinates(
   start: LatLng,
   end: LatLng,
-  targetLengthM: number,
-  seed: number,
-  amplitudeScale = 1,
-): [number, number][] {
-  const direct = haversineM(start, end)
+  arcLengthM: number,
+  side: 1 | -1,
+  viaCount: number,
+): { coordinates: [number, number][]; radiusM: number } {
+  const chord = haversineM(start, end)
+  // Solve sin(θ)/θ = chord/arc for the half angle θ, which falls from 1 to 0 on (0, π)
+  const ratio = Math.min(0.999, chord / arcLengthM)
+  let lo = 0
+  let hi = Math.PI
+  for (let i = 0; i < 40; i++) {
+    const mid = (lo + hi) / 2
+    if (Math.sin(mid) / mid > ratio) lo = mid
+    else hi = mid
+  }
+  const half = (lo + hi) / 2
+  const radiusM = arcLengthM / (2 * half)
   const bearing = bearingRad(start, end)
-  const side = seed % 2 === 0 ? 1 : -1
-  const perp = bearing + (Math.PI / 2) * side
-  const extra = Math.max(0, targetLengthM - direct * 1.25)
-  // Keep bulge moderate so ORS can route without out-and-back spikes
-  let amp = Math.min(extra * 0.28, direct * 0.55, 900) * amplitudeScale
-  if (targetLengthM > direct * 1.2) {
-    amp = Math.max(amp, Math.min(direct * 0.18, 350))
-  }
 
-  const viaCount = 3
-  const coords: [number, number][] = [[start.lng, start.lat]]
+  const coordinates: [number, number][] = [[start.lng, start.lat]]
   for (let i = 1; i <= viaCount; i++) {
-    const t = i / (viaCount + 1)
-    const along = destinationPoint(start.lat, start.lng, direct * t, bearing)
-    const bulge = Math.sin(t * Math.PI) * amp
-    const p = destinationPoint(along.lat, along.lng, bulge, perp)
-    coords.push([p.lng, p.lat])
+    // Chord from start to a point part-way along the arc
+    const swept = (2 * half * i) / (viaCount + 1)
+    const p = destinationPoint(
+      start.lat,
+      start.lng,
+      2 * radiusM * Math.sin(swept / 2),
+      bearing + side * (half - swept / 2),
+    )
+    coordinates.push([p.lng, p.lat])
   }
-  coords.push([end.lng, end.lat])
-  return coords
+  coordinates.push([end.lng, end.lat])
+  return { coordinates, radiusM }
 }
 
 function bboxAspect(coords: [number, number][]): number {
@@ -404,16 +415,16 @@ async function routeDetour(
   travel: Travel,
   start: LatLng,
   end: LatLng,
-  targetLengthM: number,
-  seed: number,
-  amplitudeScale: number,
+  arcLengthM: number,
+  side: 1 | -1,
+  viaCount: number,
 ): Promise<OrsFeature> {
-  const coordinates = detourCoordinates(start, end, targetLengthM, seed, amplitudeScale)
+  const { coordinates, radiusM } = arcCoordinates(start, end, arcLengthM, side, viaCount)
   // Limit snap distance so unreachable vias fail instead of 100km spikes
-  const radiuses = coordinates.map(() => 450)
+  const snapM = Math.round(Math.min(2000, Math.max(450, radiusM * 0.3)))
   return orsDirections(apiKey, travel, {
     coordinates,
-    radiuses,
+    radiuses: coordinates.map(() => snapM),
     instructions: false,
     continue_straight: true,
   })
@@ -543,28 +554,41 @@ async function createToRoute(
 
   let best = direct
   let bestScore = scoreRoute(direct, targetSec, travel.speedMs, false)
-  const scales = [0.6, 0.9, 1.15, 1.4]
+  const crowM = haversineM(start, end)
+  // Roads are longer than the arc drawn on the map; the direct route tells by how much
+  const roadFactor = Math.min(1.8, Math.max(1.15, directM / crowM))
+  const targetM = directSec > 0 ? (directM / directSec) * targetSec : targetDistanceM
+  let arcLengthM = targetM / roadFactor
+  let side: 1 | -1 = seed % 2 === 0 ? 1 : -1
+  const viaCount = 3 + (Math.floor(seed / 2) % 2)
 
-  for (let attempt = 0; attempt < scales.length; attempt++) {
+  for (let attempt = 0; attempt < MAX_DETOUR_ATTEMPTS; attempt++) {
     try {
       const feature = await routeDetour(
         apiKey,
         travel,
         start,
         end,
-        targetDistanceM,
-        seed + attempt * 31,
-        scales[attempt]!,
+        Math.max(arcLengthM, crowM * 1.02),
+        side,
+        viaCount,
       )
       const score = scoreRoute(feature, targetSec, travel.speedMs, false)
       if (score > bestScore) {
         best = feature
         bestScore = score
       }
-      if (score >= 0.7) break
+      if (score >= 0.8) break
+      // Aim the next attempt by how far off this one was
+      const ratio = targetSec / durationSecOf(feature, targetSec)
+      arcLengthM *= Math.min(2, Math.max(0.5, ratio))
+      // Right length but still a poor route (sharp turns): try the other side
+      if (Math.abs(ratio - 1) < 0.15) side = side === 1 ? -1 : 1
     } catch (err) {
       if (err instanceof ServiceError) break
-      // otherwise try next scale
+      // No road near a via point (often water): other side, slightly smaller
+      side = side === 1 ? -1 : 1
+      if (attempt % 2 === 1) arcLengthM *= 0.8
     }
   }
 
@@ -582,7 +606,10 @@ async function createToRoute(
   return {
     feature: best,
     kind: 'to' as const,
-    note: null as string | null,
+    note:
+      durationSecOf(best, targetSec) < targetSec * 0.75
+        ? 'Hittade ingen omväg som fyller hela tiden'
+        : null,
     durationFallback: targetSec,
     distanceFallback: targetDistanceM,
   }
