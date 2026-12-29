@@ -41,6 +41,17 @@ const ORS_PROFILE: Record<Exclude<TravelMode, 'bike'>, string> = {
 
 const MAX_ROUTE_ATTEMPTS = 5
 
+type Travel = {
+  profile: string
+  speedMs: number
+  /**
+   * Time the route by our own speed instead of ORS's. ORS has no running
+   * profile (it would time runs at walking pace), and the bike speeds are
+   * the ones shown in the UI.
+   */
+  ownPace: boolean
+}
+
 type LatLng = { lat: number; lng: number }
 
 function assertCoord(label: string, point?: { lat?: number; lng?: number }): LatLng {
@@ -281,10 +292,10 @@ type OrsFeature = {
 
 async function orsDirections(
   apiKey: string,
-  profile: string,
+  travel: Travel,
   body: Record<string, unknown>,
 ): Promise<OrsFeature> {
-  const url = `https://api.heigit.org/openrouteservice/v2/directions/${profile}/geojson`
+  const url = `https://api.heigit.org/openrouteservice/v2/directions/${travel.profile}/geojson`
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -302,19 +313,23 @@ async function orsDirections(
   if (!feature?.geometry?.coordinates?.length) {
     throw new Error('Routing returned no geometry')
   }
+  const summary = feature.properties?.summary
+  if (travel.ownPace && summary?.distance) {
+    summary.duration = summary.distance / travel.speedMs
+  }
   return feature
 }
 
 async function routeOrsRoundTrip(
   apiKey: string,
-  profile: string,
+  travel: Travel,
   lat: number,
   lng: number,
   lengthM: number,
   seed: number,
   points: number,
 ): Promise<OrsFeature> {
-  return orsDirections(apiKey, profile, {
+  return orsDirections(apiKey, travel, {
     coordinates: [[lng, lat]],
     instructions: false,
     options: {
@@ -329,11 +344,11 @@ async function routeOrsRoundTrip(
 
 async function routeDirect(
   apiKey: string,
-  profile: string,
+  travel: Travel,
   start: LatLng,
   end: LatLng,
 ): Promise<OrsFeature> {
-  return orsDirections(apiKey, profile, {
+  return orsDirections(apiKey, travel, {
     coordinates: [
       [start.lng, start.lat],
       [end.lng, end.lat],
@@ -344,7 +359,7 @@ async function routeDirect(
 
 async function routeDetour(
   apiKey: string,
-  profile: string,
+  travel: Travel,
   start: LatLng,
   end: LatLng,
   targetLengthM: number,
@@ -354,7 +369,7 @@ async function routeDetour(
   const coordinates = detourCoordinates(start, end, targetLengthM, seed, amplitudeScale)
   // Limit snap distance so unreachable vias fail instead of 100km spikes
   const radiuses = coordinates.map(() => 450)
-  return orsDirections(apiKey, profile, {
+  return orsDirections(apiKey, travel, {
     coordinates,
     radiuses,
     instructions: false,
@@ -371,7 +386,12 @@ function distanceMOf(feature: OrsFeature, fallback: number) {
 }
 
 /** Higher is better. Rejects absurdly long/short routes. */
-function scoreRoute(feature: OrsFeature, targetSec: number, preferRound = true): number {
+function scoreRoute(
+  feature: OrsFeature,
+  targetSec: number,
+  speedMs: number,
+  preferRound = true,
+): number {
   const coords = feature.geometry?.coordinates
   if (!coords?.length) return -Infinity
 
@@ -382,7 +402,7 @@ function scoreRoute(feature: OrsFeature, targetSec: number, preferRound = true):
   const ratio = dur / targetSec
   // Hard reject wild outliers (the 30h / 170km bug class)
   if (ratio > 2.2 || ratio < 0.4) return -Infinity
-  if (dist > speedFor('walk', 'regular') * targetSec * 3.5) return -Infinity
+  if (dist > speedMs * targetSec * 3.5) return -Infinity
 
   const durationScore = 1 - Math.min(1, Math.abs(dur - targetSec) / targetSec)
   const uturns = countUTurns(coords)
@@ -395,7 +415,7 @@ function scoreRoute(feature: OrsFeature, targetSec: number, preferRound = true):
 
 async function createLoopRoute(
   apiKey: string,
-  profile: string,
+  travel: Travel,
   start: LatLng,
   totalDistanceM: number,
   seed: number,
@@ -408,28 +428,31 @@ async function createLoopRoute(
 
   // Prefer native ORS round_trip — fewer spike/turnaround artifacts than custom vias
   const pointOptions = [5, 6, 7, 4]
+  // ORS round trips tend to come back 10–20% longer than requested
+  let lengthM = totalDistanceM * 0.88
 
   for (let attempt = 0; attempt < MAX_ROUTE_ATTEMPTS; attempt++) {
     const attemptSeed = seed + attempt * 53
     const points = pointOptions[attempt % pointOptions.length]!
-    // Slight length nudge helps hit target time when ORS undershoots/overshoots
-    const lengthNudge = 1 + ((attempt % 3) - 1) * 0.08
     try {
       const feature = await routeOrsRoundTrip(
         apiKey,
-        profile,
+        travel,
         start.lat,
         start.lng,
-        Math.round(totalDistanceM * lengthNudge),
+        Math.round(lengthM),
         attemptSeed,
         points,
       )
-      const score = scoreRoute(feature, targetSec, true)
+      const score = scoreRoute(feature, targetSec, travel.speedMs, true)
       if (score > bestScore) {
         best = feature
         bestScore = score
       }
       if (score >= 0.75) break
+      // Aim the next attempt by how far off this one was
+      const ratio = targetSec / durationSecOf(feature, targetSec)
+      lengthM *= Math.min(2, Math.max(0.5, ratio))
     } catch (err) {
       lastError = err instanceof Error ? err : new Error('Routing failed')
     }
@@ -450,14 +473,14 @@ async function createLoopRoute(
 
 async function createToRoute(
   apiKey: string,
-  profile: string,
+  travel: Travel,
   start: LatLng,
   end: LatLng,
   targetDistanceM: number,
   seed: number,
   durationMinutes: number,
 ) {
-  const direct = await routeDirect(apiKey, profile, start, end)
+  const direct = await routeDirect(apiKey, travel, start, end)
   const directSec = durationSecOf(direct, 0)
   const directM = distanceMOf(direct, haversineM(start, end))
   const targetSec = durationMinutes * 60
@@ -476,21 +499,21 @@ async function createToRoute(
   }
 
   let best = direct
-  let bestScore = scoreRoute(direct, targetSec, false)
+  let bestScore = scoreRoute(direct, targetSec, travel.speedMs, false)
   const scales = [0.6, 0.9, 1.15, 1.4]
 
   for (let attempt = 0; attempt < scales.length; attempt++) {
     try {
       const feature = await routeDetour(
         apiKey,
-        profile,
+        travel,
         start,
         end,
         targetDistanceM,
         seed + attempt * 31,
         scales[attempt]!,
       )
-      const score = scoreRoute(feature, targetSec, false)
+      const score = scoreRoute(feature, targetSec, travel.speedMs, false)
       if (score > bestScore) {
         best = feature
         bestScore = score
@@ -529,20 +552,24 @@ export async function createRoute(body: CreateRouteInput) {
   }
 
   const totalDistanceM = Math.round(speedFor(mode, bikeType) * durationMinutes * 60)
-  const profile = profileFor(mode, bikeType)
+  const travel: Travel = {
+    profile: profileFor(mode, bikeType),
+    speedMs: speedFor(mode, bikeType),
+    ownPace: mode === 'run' || mode === 'bike',
+  }
   const seed = seedToInt(body.seed)
 
   const result = end
     ? await createToRoute(
         apiKey,
-        profile,
+        travel,
         start,
         end,
         totalDistanceM,
         seed,
         durationMinutes,
       )
-    : await createLoopRoute(apiKey, profile, start, totalDistanceM, seed, durationMinutes)
+    : await createLoopRoute(apiKey, travel, start, totalDistanceM, seed, durationMinutes)
 
   const coordinates = result.feature.geometry!.coordinates!
   const distanceMeters = distanceMOf(result.feature, result.distanceFallback)
